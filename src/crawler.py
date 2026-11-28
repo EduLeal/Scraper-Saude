@@ -1,6 +1,6 @@
 import asyncio
+import random
 import os
-from datetime import datetime
 from playwright.async_api import async_playwright
 from seleniumbase import sb_cdp
 from dotenv import load_dotenv
@@ -8,90 +8,145 @@ from src.db import db_manager
 
 load_dotenv()
 
+def _iniciar_sb():
+    return sb_cdp.Chrome(locale="pt-BR", headless=False)
+
 async def extrair_dados_da_pagina(pagina, empresa):
+    #extrai os links e status da página usando <article>
     novos_links = 0
     erros = 0
 
-    print(f"[{empresa.upper()}] Analisando página...")
+    print(f"[{empresa.upper()}] analisando página...")
     try:
-        seletor_card_reclamacao = f'a[href^="/{empresa}/"]'
-        await pagina.wait_for_selector(seletor_card_reclamacao, timeout=15000)
+        seletor_link = f'article a[href^="/{empresa}/"], a[href^="/{empresa}/"]'
         
-        elementos_links = await pagina.locator(seletor_card_reclamacao).all()
-        endereco_base = os.getenv("ENDERECO_BASE_CRAWLER", "https://www.reclameaqui.com.br")
+        await pagina.wait_for_selector(seletor_link, state="attached", timeout=30000)
         
-        for elemento in elementos_links:
-            href = await elemento.get_attribute('href')
-            if not href or '_' not in href:
-                continue
-            
-            url_reclamacao = f"{endereco_base.rstrip('/')}/{href.lstrip('/')}"
-            
-            try:
-                hash_url = href.strip('/').split('_', 1)[1]
-                if len(hash_url) < 10: 
+        endereco_base = os.getenv("ENDERECO_BASE_CRAWLER")
+        if not endereco_base:
+            raise ValueError("variavel nao definida no .env")
+        
+        artigos = await pagina.locator('article').all()
+        
+        if artigos:
+            for artigo in artigos:
+                link_loc = artigo.locator(f'a[href^="/{empresa}/"]').first
+                if await link_loc.count() == 0:
                     continue
-            except Exception:
-                continue
-            
-            status = "Pendente" 
-            try:
-                texto_elemento = await elemento.locator('xpath=../../..').inner_text()
-                texto_elemento = texto_elemento.lower()
-            except:
-                texto_elemento = (await elemento.inner_text()).lower()
-            
-            if "não respondida" in texto_elemento:
-                status = "Não Respondida"
-            elif "respondida" in texto_elemento:
-                status = "Respondida"
-            elif "não resolvido" in texto_elemento: 
-                status = "Não Resolvido"    
-            elif "resolvido" in texto_elemento:
-                status = "Resolvido"
+                    
+                href = await link_loc.get_attribute('href')
+                if not href or '_' not in href:
+                    continue
                 
-            inserido = await db_manager.inserir_ou_atualizar_fila(hash_url, empresa, url_reclamacao, status)
-            novos_links += inserido
+                url_reclamacao = f"{endereco_base.rstrip('/')}/{href.lstrip('/')}"
+                try:
+                    hash_url = href.strip('/').split('_')[-1]
+                    if len(hash_url) < 10:
+                        continue
+                except Exception:
+                    continue
+                
+                try:
+                    badge = artigo.locator('[data-slot="badge"]').first
+                    if await badge.count() > 0:
+                        texto_elemento = (await badge.inner_text()).lower()
+                    else:
+                        texto_elemento = (await artigo.inner_text()).lower()
+                except Exception:
+                    texto_elemento = ""
+
+                status = "Pendente"
+                if "não respondida" in texto_elemento:
+                    status = "Não Respondida"
+                elif "em réplica" in texto_elemento or "réplica" in texto_elemento:
+                    status = "Em Réplica"
+                elif "não resolvido" in texto_elemento or "não resolvida" in texto_elemento: 
+                    status = "Não Resolvido"
+                elif "respondida" in texto_elemento:
+                    status = "Respondida"
+                elif "resolvido" in texto_elemento or "resolvida" in texto_elemento:
+                    status = "Resolvido"
+                    
+                inserido = await db_manager.inserir_ou_atualizar_fila(hash_url, empresa, url_reclamacao, status)
+                novos_links += inserido
+        else:
+            elementos_links = await pagina.locator(f'a[href^="/{empresa}/"]').all()
+            hashes_vistos = set()
             
+            for elemento in elementos_links:
+                href = await elemento.get_attribute('href')
+                if not href or '_' not in href:
+                    continue
+                
+                try:
+                    hash_url = href.strip('/').split('_')[-1]
+                    if len(hash_url) < 10 or hash_url in hashes_vistos:
+                        continue
+                    hashes_vistos.add(hash_url)
+                except Exception:
+                    continue
+                
+                url_reclamacao = f"{endereco_base.rstrip('/')}/{href.lstrip('/')}"
+                status = "Pendente"
+                try:
+                    texto_elemento = (await elemento.locator('xpath=../../..').inner_text()).lower()
+                except Exception:
+                    texto_elemento = (await elemento.inner_text()).lower()
+                
+                if "não respondida" in texto_elemento:
+                    status = "Não Respondida"
+                elif "em réplica" in texto_elemento or "réplica" in texto_elemento:
+                    status = "Em Réplica"
+                elif "não resolvido" in texto_elemento or "não resolvida" in texto_elemento: 
+                    status = "Não Resolvido"
+                elif "respondida" in texto_elemento:
+                    status = "Respondida"
+                elif "resolvido" in texto_elemento or "resolvida" in texto_elemento:
+                    status = "Resolvido"
+                    
+                inserido = await db_manager.inserir_ou_atualizar_fila(hash_url, empresa, url_reclamacao, status)
+                novos_links += inserido
+                
     except Exception as e:
-        print(f"[{empresa.upper()}] Falha ao extrair a página: {e}")
+        print(f"[{empresa.upper()}] falha ao extrair a página: {e}")
         erros += 1
 
     return novos_links, erros
 
-async def processar_empresa(browser, url_base, total_paginas):
-    """Processa todas as páginas de uma empresa específica em uma aba isolada"""
-    # extrai o nome da empresa da URL
+async def processar_empresa(context, semaforo_nav, url_base, total_paginas, delay_inicial=0):
+    #processa as páginas de uma empresa em aba isolada
+    await asyncio.sleep(delay_inicial)
+    
     partes_url = url_base.strip('/').split('/')
     empresa = partes_url[4] if len(partes_url) > 4 else "desconhecida"
     
     print(f"\n=== [CRAWLER] Iniciando empresa: {empresa.upper()} ===")
     
-    # cria uma nova aba isolada dentro do mesmo navegador
-    pagina = await browser.new_page()
+    pagina = await context.new_page()
     estatisticas = {"novos": 0, "erros": 0}
     
     try:
         for numero_pagina in range(1, total_paginas + 1):
             url_paginada = f"{url_base}?pagina={numero_pagina}"
-            print(f"[{empresa.upper()}] Página {numero_pagina}/{total_paginas} acessando...")
             
-            try:
-                await pagina.goto(url_paginada, wait_until="domcontentloaded", timeout=60000)
-                await asyncio.sleep(3) # pausa leve anti-bloqueio
-                
-                qtd_novos, qtd_erros = await extrair_dados_da_pagina(pagina, empresa)
-                estatisticas["novos"] += qtd_novos
-                estatisticas["erros"] += qtd_erros
-                
-            except Exception as e:
-                print(f"[{empresa.upper()}] Erro ao processar a página {numero_pagina}: {e}")
-                estatisticas["erros"] += 1
+            async with semaforo_nav:
+                print(f"[{empresa.upper()}] Página {numero_pagina}/{total_paginas} acessando...")
+                try:
+                    await pagina.goto(url_paginada, wait_until="domcontentloaded", timeout=60000)
+                    await asyncio.sleep(random.uniform(2.5, 4.5))
+                    
+                    qtd_novos, qtd_erros = await extrair_dados_da_pagina(pagina, empresa)
+                    estatisticas["novos"] += qtd_novos
+                    estatisticas["erros"] += qtd_erros
+                    
+                except Exception as e:
+                    print(f"[{empresa.upper()}] Erro ao processar a página {numero_pagina}: {e}")
+                    estatisticas["erros"] += 1
             
-            # pausa aleatória entre páginas da mesma empresa
             if numero_pagina < total_paginas:
-                tempo_espera = asyncio.get_running_loop().time() # placeholder ou random uniform
-                await asyncio.sleep(5)
+                tempo_espera = random.uniform(6.0, 10.0)
+                print(f"[{empresa.upper()}] Aguardando {tempo_espera:.1f}s para próxima página...")
+                await asyncio.sleep(tempo_espera)
                 
     finally:
         await pagina.close()
@@ -100,7 +155,6 @@ async def processar_empresa(browser, url_base, total_paginas):
     return estatisticas
 
 async def varrer_txt_async(caminho_txt, paginas_por_empresa=1):
-    """Lê o arquivo de URLs e dispara o Crawler de todas as empresas EM PARALELO"""
     total_estatisticas = {"novos": 0, "erros": 0}
     
     if not os.path.exists(caminho_txt):
@@ -113,18 +167,19 @@ async def varrer_txt_async(caminho_txt, paginas_por_empresa=1):
     if not urls_alvo:
         return total_estatisticas
 
-    # inicia o SeleniumBase CDP para camuflagem contra o Cloudflare
-    sb = sb_cdp.Chrome(locale="pt-BR", headless=False) 
+    sb = await asyncio.to_thread(_iniciar_sb)
     endpoint_url = sb.get_endpoint_url()
     
     try:
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(endpoint_url)
+            context = browser.contexts[0]
             
-            # cria uma lista de tarefas assíncronas para rodar todas as empresas juntas
+            semaforo_nav = asyncio.Semaphore(2)
+            
             tarefas = [
-                processar_empresa(browser, url, paginas_por_empresa) 
-                for url in urls_alvo
+                processar_empresa(context, semaforo_nav, url, paginas_por_empresa, delay_inicial=idx * 3.0) 
+                for idx, url in enumerate(urls_alvo)
             ]
             
             resultados = await asyncio.gather(*tarefas)
@@ -136,8 +191,8 @@ async def varrer_txt_async(caminho_txt, paginas_por_empresa=1):
             await browser.close()
     finally:
         try:
-            sb.driver.quit()
-        except:
+            await asyncio.to_thread(sb.driver.quit)
+        except Exception:
             pass
             
     return total_estatisticas

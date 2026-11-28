@@ -1,103 +1,141 @@
-import time
+import asyncio
 import random
 import os
 import gzip
 from datetime import datetime
-from playwright.sync_api import sync_playwright
+from playwright.async_api import async_playwright
 from seleniumbase import sb_cdp 
 from src.db import db_manager
-
-
-def aguardar_exec():
-    tempo_espera = random.uniform(7.0,13.5)
-    time.sleep(tempo_espera)
+from dotenv import load_dotenv
+load_dotenv()
 
 def salvar_camada_bronze(html, empresa, hash_url):
+    #salva o HTML compactado em GZIP (em thread separada)
     hoje = datetime.now()
-    caminho_base = os.getenv("CAMINHO_DRIVE_BRONZE")
+    caminho_base = os.getenv("CAMINHO_DRIVE_BRONZE", "./dados_bronze")
     caminho_pasta = os.path.join(caminho_base, hoje.strftime("%Y"), hoje.strftime("%m"), hoje.strftime("%d"))
     os.makedirs(caminho_pasta, exist_ok=True)
+    
     nome_arquivo = f"{empresa}_{hash_url}.html.gz"
     caminho_completo = os.path.join(caminho_pasta, nome_arquivo)
     
     with gzip.open(caminho_completo, 'wt', encoding='utf-8') as f:
         f.write(html)
-    print(f"arquivo salvo: {caminho_completo}")
+    print(f"[{empresa.upper()}] Arquivo salvo: {nome_arquivo}")
 
-def consumir_fila():
+async def processar_reclamacao(context, semaforo, item, estatisticas):
+    hash_url, empresa, url_completa = item
+    
+    async with semaforo:
+        await asyncio.sleep(random.uniform(1.5, 4.0))
+        
+        pagina = await context.new_page()
+        try:
+            print(f"[{empresa.upper()}] Acessando: {hash_url}")
+            await pagina.goto(url_completa, wait_until="domcontentloaded", timeout=60000)
+            
+            titulo_pagina = (await pagina.title()).lower() #tenta ver se está desativada pelo titulo
+            if "reclamação desativada" in titulo_pagina or "página não encontrada" in titulo_pagina:
+                print(f"[{empresa.upper()}] aviso: reclamação desativada pelo título ({hash_url}).")
+                html_bruto = await pagina.content()
+                await asyncio.to_thread(salvar_camada_bronze, html_bruto, empresa, hash_url)
+                await db_manager.marcar_como_desativada(hash_url)
+                estatisticas["baixados"] += 1
+                return
+
+            try: #anuncios
+                seletor_anuncio = 'button[data-ra-ads-interstitial-close]' 
+                await pagina.wait_for_selector(seletor_anuncio, timeout=2500)
+                await pagina.click(seletor_anuncio)
+                await asyncio.sleep(0.5)
+            except:
+                pass
+            
+            try:
+                await pagina.wait_for_selector('[data-testid="complaint-description"]', timeout=20000)
+                html_bruto = await pagina.content()
+                
+                await asyncio.to_thread(salvar_camada_bronze, html_bruto, empresa, hash_url)
+                await db_manager.atualizar_status_baixado(hash_url)
+                estatisticas["baixados"] += 1
+                
+            except Exception:
+                
+                titulo_pos = (await pagina.title()).lower()
+                try:
+                    texto_visivel = (await pagina.locator('body').inner_text()).lower()
+                except:
+                    texto_visivel = ""
+                
+                frases_inativas = [
+                    "reclamação desativada",
+                    "página não encontrada"
+                ]
+                
+                if any(f in titulo_pos for f in frases_inativas) or any(f in texto_visivel for f in frases_inativas):
+                    print(f"[{empresa.upper()}] aviso: reclamação desativada ({hash_url}).")
+                    html_bruto = await pagina.content()
+                    await asyncio.to_thread(salvar_camada_bronze, html_bruto, empresa, hash_url)
+                    await db_manager.marcar_como_desativada(hash_url)
+                    estatisticas["baixados"] += 1
+                else:
+                    raise Exception("timeout ao carregar descrição (Falso Positivo evitado, mantida na fila).")
+                    
+        except Exception as e:
+            print(f"[{empresa.upper()}] Falha em {hash_url}: {e}")
+            estatisticas["erros"] += 1
+            
+        finally:
+            await pagina.close()
+            await asyncio.sleep(random.uniform(5.0, 9.0))
+
+def _iniciar_sb():
+    return sb_cdp.Chrome(locale="pt-BR", headless=False)
+
+async def consumir_fila_async(limite_abas_simultaneas=3):
+    #consome a fila do banco em lotes, usando multiplas abas controladas por semáforo
     estatisticas = {"baixados": 0, "erros": 0}
 
-    reclamacoes_pendentes = db_manager.obter_pendentes()    
+    reclamacoes_pendentes = await db_manager.obter_pendentes()    
     if not reclamacoes_pendentes:
-        print('fila vazia')
+        print("Fila vazia! Nenhuma reclamação pendente.")
         return estatisticas
 
-    print(f"encontradas {len(reclamacoes_pendentes)} reclamações na fila, scrapper iniciando")
+    print(f"Encontradas {len(reclamacoes_pendentes)} reclamações na fila. Iniciando Scraper")
 
     tamanho_batch = 15
+    semaforo = asyncio.Semaphore(limite_abas_simultaneas)
 
     for i in range(0, len(reclamacoes_pendentes), tamanho_batch):
         lote_atual = reclamacoes_pendentes[i:i + tamanho_batch]
         numero_lote = (i // tamanho_batch) + 1
-        print(f"\nbatch {numero_lote} (fila {i+1} a {i+len(lote_atual)})")
+        print(f"\n--- BATCH {numero_lote} (Itens {i+1} a {i+len(lote_atual)} de {len(reclamacoes_pendentes)}) ---")
         
-        sb = sb_cdp.Chrome(locale="pt-BR", headless=False)
+        sb = await asyncio.to_thread(_iniciar_sb)
         endpoint_url = sb.get_endpoint_url()
         
         try:
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(endpoint_url)
+            async with async_playwright() as p:
+                browser = await p.chromium.connect_over_cdp(endpoint_url)
                 context = browser.contexts[0]
-                pagina = context.pages[0]
 
-                for hash_url, empresa, url_completa in lote_atual:
-                    try:
-                        print(f"\nurl acessada: {url_completa}")
-                        pagina.goto(url_completa, wait_until="domcontentloaded", timeout=60000)
-                        
-                        try: 
-                            seletor_anuncio = 'button[data-ra-ads-interstitial-close]' 
-                            pagina.wait_for_selector(seletor_anuncio, timeout=3000)
-                            pagina.click(seletor_anuncio)
-                            print("anuncio fechado")
-                            time.sleep(1)
-                        except:
-                            pass
-                        
-                        try:
-                            pagina.wait_for_selector('[data-testid="complaint-description"]', timeout=20000)
-                            html_bruto = pagina.content()
-                            salvar_camada_bronze(html_bruto, empresa, hash_url)
-                            
-                            db_manager.atualizar_status_baixado(hash_url)
-                            
-                        except:
-                            html_bruto = pagina.content()
-                            texto_pagina = html_bruto.lower()
-                            
-                            if "desativada" in texto_pagina or "inativa" in texto_pagina:
-                                print("aviso: reclamação inativa/deletada comprovada. Atualizando status no banco.")
-                                salvar_camada_bronze(html_bruto, empresa, hash_url)
-                                db_manager.marcar_como_desativada(hash_url)
-                            else:
-                                raise Exception("descrição não carregou a tempo e o link não está desativado.")
-                                
-                        estatisticas["baixados"] += 1
-                        
-                    except Exception as e:
-                        print(f"falha ao processar {url_completa}. erro: {e}")
-                        estatisticas["erros"] += 1
-                    
-                    aguardar_exec()
+                # cria as tarefas do lote atual e dispara todas sob o controle do Semáforo 
+                tarefas = [
+                    processar_reclamacao(context, semaforo, item, estatisticas)
+                    for item in lote_atual
+                ]
+                await asyncio.gather(*tarefas)
 
-                browser.close()
-                
+                await browser.close()
         finally:
-            sb.driver.quit()
+            try:
+                await asyncio.to_thread(sb.driver.quit)
+            except:
+                pass
             
         if i + tamanho_batch < len(reclamacoes_pendentes):
             tempo_descanso = random.uniform(20.0, 30.0)
-            print(f"\nbatch {numero_lote} concluído. aguardando {tempo_descanso:.1f} segundos...")
-            time.sleep(tempo_descanso)
+            print(f"\nBatch {numero_lote} concluído. Descansando navegador por {tempo_descanso:.1f}s...")
+            await asyncio.sleep(tempo_descanso)
             
     return estatisticas

@@ -9,3 +9,5 @@ __pycache__/
 urls.txt
 
 controle_fila.db
+
+dados_bronze/

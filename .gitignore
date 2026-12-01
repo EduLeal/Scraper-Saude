@@ -13,3 +13,8 @@ controle_fila.db
 dados_bronze/
 
 dados_silver/
+
+*.db-wal
+*.db-shm
+
+.ipynb_checkpoints/

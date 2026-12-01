@@ -187,4 +187,4 @@ copy .env.example .env
 - [Playwright para Python](https://playwright.dev/python/docs/api/class-playwright)
 - [SeleniumBase](https://seleniumbase.io/)
 - [intfloat/multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base)
-- ANS: beneficiários ativos e Índice Geral de Reclamações por operadora
+- [ANS: beneficiários ativos e Índice Geral de Reclamações por operadora](https://www.gov.br/ans/pt-br/assuntos/informacoes-e-avaliacoes-de-operadoras/indice-de-reclamacoes-2)

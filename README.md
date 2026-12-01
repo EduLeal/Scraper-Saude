@@ -178,7 +178,7 @@ copy .env.example .env
 
 ## Próximos passos
 
-- Conferir à mão os casos com confiança baixa (o `amostra_auditoria_60.xlsx` é o começo) e retreinar o modelo.
+- Retreinar o modelo.
 - Aumentar a janela de tempo e o número de operadoras.
 - Cruzar com as NIPs por operadora quando a ANS publicar dados mais recentes.
 

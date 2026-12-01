@@ -178,7 +178,7 @@ copy .env.example .env
 
 ## Próximos passos
 
-- Conferir à mão os casos com confiança baixa (o `amostra_auditoria_60.xlsx` é o começo) e retreinar o modelo.
+- Retreinar o modelo.
 - Aumentar a janela de tempo e o número de operadoras.
 - Cruzar com as NIPs por operadora quando a ANS publicar dados mais recentes.
 
@@ -187,4 +187,4 @@ copy .env.example .env
 - [Playwright para Python](https://playwright.dev/python/docs/api/class-playwright)
 - [SeleniumBase](https://seleniumbase.io/)
 - [intfloat/multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base)
-- ANS: beneficiários ativos e Índice Geral de Reclamações por operadora
+- [ANS: beneficiários ativos e Índice Geral de Reclamações por operadora](https://www.gov.br/ans/pt-br/assuntos/informacoes-e-avaliacoes-de-operadoras/indice-de-reclamacoes-2)
